@@ -48,10 +48,16 @@ jobs:
         run: |
           set -euo pipefail
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
-          sudo fallocate -l 10G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          SWAP_PATH="/swapfile_lto"
+          if [ -d /mnt ] && [ "$(df -BG --output=avail /mnt | tail -n1 | tr -dc '0-9')" -ge 14 ]; then
+            SWAP_PATH="/mnt/swapfile_lto"
+          fi
+          echo "创建额外 10G Swap: $SWAP_PATH"
+          sudo fallocate -l 10G "$SWAP_PATH"
+          sudo chmod 600 "$SWAP_PATH"
+          sudo mkswap "$SWAP_PATH"
+          sudo swapon "$SWAP_PATH"
+          swapon --show
           free -h
           df -h
 
