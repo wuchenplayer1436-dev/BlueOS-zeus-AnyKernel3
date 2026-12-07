@@ -1,0 +1,258 @@
+name: Build BlueOS 1.0 (zeus) SukiSU-Nova + SUSFS AnyKernel3
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_susfs:
+        description: "启用 SUSFS 内核隐藏补丁"
+        required: true
+        type: boolean
+        default: true
+      enable_kpm:
+        description: "启用 SukiSU-Nova KPM 支持 (可能轻微增加体积)"
+        required: false
+        type: boolean
+        default: false
+      ksu_branch:
+        description: "SukiSU-Nova 分支/提交 (留空自动选择: SUSFS=builtin, 纯KSU=main)"
+        required: false
+        type: string
+        default: ""
+      use_thin_lto:
+        description: "如 Full LTO 内存不足再勾此项（默认关闭以 100% 匹配原版 Full LTO + CFI）"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  KERNEL_REPO: https://github.com/LineageOS/android_kernel_xiaomi_sm8450.git
+  KERNEL_COMMIT: eff4b40407a1b6f1b1ab84554cbb540bcb495175
+  TARGET_VERMAGIC_SUFFIX: -gki-geff4b40407a1
+  TARGET_UNAME_RELEASE: 5.10.269-gki-geff4b40407a1
+  CLANG_REPO: https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r596125.git
+
+jobs:
+  build-zeus-blueos-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v4
+
+      - name: 清理运行器空间并配置 10GB Swap（防止 Full LTO OOM）
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo fallocate -l 10G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h
+
+      - name: 安装编译依赖
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl device-tree-compiler \
+            flex git kmod libelf-dev libssl-dev lld make pahole patch perl \
+            python3 rsync unzip zip zstd
+
+      - name: 克隆 BlueOS 1.0 (zeus) 同源内核源码 (eff4b40407a1)
+        run: |
+          set -euo pipefail
+          KERNEL_ROOT="$GITHUB_WORKSPACE/kernel_workspace"
+          mkdir -p "$KERNEL_ROOT/common"
+          git -C "$KERNEL_ROOT/common" init
+          git -C "$KERNEL_ROOT/common" remote add origin "$KERNEL_REPO"
+          git -C "$KERNEL_ROOT/common" fetch --depth 1 origin "$KERNEL_COMMIT"
+          git -C "$KERNEL_ROOT/common" checkout FETCH_HEAD
+          echo "KERNEL_ROOT=$KERNEL_ROOT" >> "$GITHUB_ENV"
+          echo "Kernel HEAD: $(git -C "$KERNEL_ROOT/common" rev-parse HEAD)"
+
+      - name: 拉取同版 AOSP Clang 22.0.2 (r596125) 工具链
+        run: |
+          set -euo pipefail
+          CLANG_DIR="$GITHUB_WORKSPACE/clang-r596125"
+          git clone --depth 1 "$CLANG_REPO" "$CLANG_DIR"
+          "$CLANG_DIR/bin/clang" --version
+          echo "CLANG_DIR=$CLANG_DIR" >> "$GITHUB_ENV"
+
+      - name: 克隆补丁脚本与 SUSFS 源码
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/LingLuo17/AnyKernel3.git "$GITHUB_WORKSPACE/lingluo_ref"
+          git clone --depth 1 https://github.com/WildKernels/kernel_patches.git "$GITHUB_WORKSPACE/kernel_patches"
+          git clone --depth 1 https://github.com/ShirkNeko/SukiSU_patch.git "$GITHUB_WORKSPACE/SukiSU_patch"
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            git clone --depth 1 -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git "$GITHUB_WORKSPACE/susfs4ksu"
+          fi
+          echo "SUSFS4KSU=$GITHUB_WORKSPACE/susfs4ksu" >> "$GITHUB_ENV"
+          echo "KERNEL_PATCHES=$GITHUB_WORKSPACE/kernel_patches" >> "$GITHUB_ENV"
+          echo "SUKISU_PATCHES=$GITHUB_WORKSPACE/SukiSU_patch" >> "$GITHUB_ENV"
+
+      - name: 集成 SukiSU-Nova 内核驱动
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          set -euo pipefail
+          BRANCH="${{ inputs.ksu_branch }}"
+          if [ -z "$BRANCH" ]; then
+            if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+              BRANCH="builtin"
+            else
+              BRANCH="main"
+            fi
+          fi
+          echo "使用 SukiSU-Nova 分支: $BRANCH"
+          curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" | bash -s -- "$BRANCH"
+
+          if [ -f "$GITHUB_WORKSPACE/lingluo_ref/scripts/ksu_post_setup.sh" ]; then
+            bash "$GITHUB_WORKSPACE/lingluo_ref/scripts/ksu_post_setup.sh" KernelSU sukisu || true
+          fi
+          if [ -f "$GITHUB_WORKSPACE/lingluo_ref/scripts/sukisu_uapi_sync/sync.sh" ]; then
+            bash "$GITHUB_WORKSPACE/lingluo_ref/scripts/sukisu_uapi_sync/sync.sh" KernelSU || true
+          fi
+          if [ -f "$GITHUB_WORKSPACE/lingluo_ref/scripts/sukisu_seccomp_filter/apply.sh" ]; then
+            bash "$GITHUB_WORKSPACE/lingluo_ref/scripts/sukisu_seccomp_filter/apply.sh" KernelSU || true
+          fi
+
+      - name: 应用 SUSFS 补丁 (gki-android12-5.10)
+        if: inputs.enable_susfs
+        working-directory: ${{ env.KERNEL_ROOT }}
+        env:
+          ANDROID_VERSION: android12
+          KERNEL_VERSION: "5.10"
+          KSU_VARIANT: SukiSU-Nova
+          OS_PATCH_LEVEL: lts
+          SUB_LEVEL: "269"
+          LEGACY_SUKISU_CONFIG: "false"
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/lingluo_ref/scripts/susfs_fixes/apply.sh"
+
+      - name: 生成严格对齐 BlueOS 1.0 的 .config（锁定 vermagic 与 KABI）
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp "$GITHUB_WORKSPACE/config/blueos_zeus_stock.config" out/.config
+
+          # 锁定 vermagic = 5.10.269-gki-geff4b40407a1，避免出现 -dirty 导致 390 个 vendor_dlkm 模块拒载
+          scripts/config --file out/.config \
+            --set-str CONFIG_LOCALVERSION "$TARGET_VERMAGIC_SUFFIX" \
+            --disable CONFIG_LOCALVERSION_AUTO
+
+          # 启用 SukiSU-Nova
+          scripts/config --file out/.config \
+            --enable CONFIG_KSU \
+            --enable CONFIG_KPROBES \
+            --enable CONFIG_HAVE_KPROBES \
+            --enable CONFIG_KPROBE_EVENTS \
+            --enable CONFIG_OVERLAY_FS
+
+          if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+            scripts/config --file out/.config --enable CONFIG_KPM || true
+          fi
+
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            scripts/config --file out/.config \
+              --enable CONFIG_KSU_SUSFS \
+              --enable CONFIG_KSU_SUSFS_SUS_PATH \
+              --enable CONFIG_KSU_SUSFS_SUS_MOUNT \
+              --enable CONFIG_KSU_SUSFS_SUS_KSTAT \
+              --enable CONFIG_KSU_SUSFS_SPOOF_UNAME \
+              --enable CONFIG_KSU_SUSFS_ENABLE_LOG \
+              --enable CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+              --enable CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+              --enable CONFIG_KSU_SUSFS_OPEN_REDIRECT \
+              --enable CONFIG_KSU_SUSFS_SUS_MAP
+            if grep -q 'config KSU_HOOK_SUSFS_INLINE' "$KERNEL_ROOT/KernelSU/kernel/Kconfig" 2>/dev/null; then
+              scripts/config --file out/.config --enable CONFIG_KSU_HOOK_SUSFS_INLINE
+            fi
+          else
+            scripts/config --file out/.config --disable CONFIG_KSU_SUSFS
+          fi
+
+          if [ "${{ inputs.use_thin_lto }}" = "true" ]; then
+            scripts/config --file out/.config \
+              --disable CONFIG_LTO_CLANG_FULL \
+              --enable CONFIG_LTO_CLANG_THIN
+          fi
+
+          # 清理原机 .config 中的构建路径绑定，保留完整硬件驱动与 KABI 选项
+          export PATH="$CLANG_DIR/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          echo "=== 关键配置核对 ==="
+          grep -E "^CONFIG_(LOCALVERSION|MODVERSIONS|CFI_CLANG|LTO_CLANG|ANDROID_KABI|KSU)" out/.config || true
+
+      - name: 编译内核 Image
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          set -euo pipefail
+          export PATH="$CLANG_DIR/bin:$PATH"
+          export KBUILD_BUILD_USER="nobody"
+          export KBUILD_BUILD_HOST="android-build"
+          # 防止 setlocalversion 追加 -dirty 或 + 号
+          export LOCALVERSION=""
+          touch .scmversion
+
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="-D__ANDROID_COMMON_KERNEL__" \
+            Image
+
+      - name: 校验编译出的内核版本字符串与 vermagic
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          set -euo pipefail
+          IMG="out/arch/arm64/boot/Image"
+          [ -f "$IMG" ] || { echo "::error::未找到 $IMG"; exit 1; }
+          ls -lh "$IMG"
+          BANNER=$(strings "$IMG" | grep -m1 "^Linux version 5\.10\." || true)
+          echo "编译产物版本: $BANNER"
+          if ! echo "$BANNER" | grep -qF "Linux version $TARGET_UNAME_RELEASE "; then
+            echo "::error::vermagic 不匹配！期望包含 '$TARGET_UNAME_RELEASE'，实际为: $BANNER"
+            exit 1
+          fi
+          echo "✓ vermagic 与 BlueOS 1.0 的 390 个 vendor_dlkm 模块完全一致！"
+
+      - name: 打包 AnyKernel3.zip
+        run: |
+          set -euo pipefail
+          AK3_DIR="$GITHUB_WORKSPACE/AK3_build"
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git "$AK3_DIR"
+          rm -rf "$AK3_DIR/.git" "$AK3_DIR/README.md" "$AK3_DIR/modules" "$AK3_DIR/patch" "$AK3_DIR/ramdisk"
+          cp "$GITHUB_WORKSPACE/anykernel3/anykernel.sh" "$AK3_DIR/anykernel.sh"
+          cp "$GITHUB_WORKSPACE/anykernel3/banner" "$AK3_DIR/banner"
+          cp "$KERNEL_ROOT/common/out/arch/arm64/boot/Image" "$AK3_DIR/Image"
+          chmod 0755 "$AK3_DIR/anykernel.sh"
+
+          OUT_DIR="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$OUT_DIR"
+          SUFFIX="SukiSU-Nova"
+          [ "${{ inputs.enable_susfs }}" = "true" ] && SUFFIX="${SUFFIX}-SUSFS"
+          [ "${{ inputs.enable_kpm }}" = "true" ] && SUFFIX="${SUFFIX}-KPM"
+          ZIP_NAME="${SUFFIX}-BlueOS-zeus-5.10.269-AnyKernel3.zip"
+
+          (cd "$AK3_DIR" && zip -r9 "$OUT_DIR/$ZIP_NAME" .)
+          cp "$KERNEL_ROOT/common/out/arch/arm64/boot/Image" "$OUT_DIR/Image"
+          ls -lh "$OUT_DIR"
+
+      - name: 上传 AnyKernel3.zip 与原始 Image 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: BlueOS-zeus-5.10.269-SukiSU-Nova-AnyKernel3
+          path: ${{ github.workspace }}/artifacts/*
+          retention-days: 30
