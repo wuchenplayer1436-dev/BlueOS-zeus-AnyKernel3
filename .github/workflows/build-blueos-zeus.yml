@@ -108,22 +108,48 @@ jobs:
         run: |
           set -euo pipefail
           BRANCH="${{ inputs.ksu_branch }}"
-          if [ -z "$BRANCH" ]; then
-            if [ "${{ inputs.enable_susfs }}" = "true" ]; then
-              BRANCH="builtin"
-            else
-              BRANCH="main"
+          if [ -z "$BRANCH" ] && [ -f "$GITHUB_WORKSPACE/third_party/sukisu-nova-builtin.tar.gz" ]; then
+            echo "使用仓库内置 SukiSU-Nova (builtin @ ff3502b1, UAPI=6, 离线免卡顿)"
+            mkdir -p "$KERNEL_ROOT/KernelSU"
+            tar -xzf "$GITHUB_WORKSPACE/third_party/sukisu-nova-builtin.tar.gz" -C "$KERNEL_ROOT/KernelSU"
+
+            DRIVER_DIR="$KERNEL_ROOT/common/drivers"
+            ln -sfn "$(realpath --relative-to="$DRIVER_DIR" "$KERNEL_ROOT/KernelSU/kernel")" "$DRIVER_DIR/kernelsu"
+            grep -q "kernelsu" "$DRIVER_DIR/Makefile" || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$DRIVER_DIR/Makefile"
+            grep -q 'source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig" || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"
+
+            # 固定上游版本元数据，避免 make 阶段再去 curl/unshallow 连 port 20004 卡死
+            VERSION_MK="$KERNEL_ROOT/KernelSU/kernel/kbuild-config/version.mk"
+            if [ -f "$VERSION_MK" ]; then
+              python3 - "$VERSION_MK" <<'PYEOF'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p, encoding="utf-8").read()
+          s = re.sub(r'^\$\(shell .*--unshallow.*\)$', '# unshallow disabled (vendored)', s, flags=re.M)
+          s = re.sub(r'^KSU_RELEASE_VER\s*:=.*$', 'KSU_RELEASE_VER  := 3.0.0-r1', s, flags=re.M)
+          s = re.sub(r'^RELEASE_COMMITS\s*:=.*$', 'RELEASE_COMMITS  := 4142', s, flags=re.M)
+          s = re.sub(r'^KSU_VERSION_FULL\s*:=.*$', 'KSU_VERSION_FULL := v3.0.0-r1-ff3502b1@BlueOS', s, flags=re.M)
+          open(p, "w", encoding="utf-8").write(s)
+          PYEOF
+              grep -E '^(KSU_RELEASE_VER|RELEASE_COMMITS|KSU_VERSION_FULL)' "$VERSION_MK"
+            fi
+          else
+            [ -n "$BRANCH" ] || BRANCH="builtin"
+            echo "在线拉取 SukiSU-Nova 分支: $BRANCH"
+            git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 clone --depth 1 -b "$BRANCH" \
+              https://git.zako.shirkneko.top:20004/shirkneko/SukiSU "$KERNEL_ROOT/KernelSU"
+            DRIVER_DIR="$KERNEL_ROOT/common/drivers"
+            ln -sfn "$(realpath --relative-to="$DRIVER_DIR" "$KERNEL_ROOT/KernelSU/kernel")" "$DRIVER_DIR/kernelsu"
+            grep -q "kernelsu" "$DRIVER_DIR/Makefile" || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$DRIVER_DIR/Makefile"
+            grep -q 'source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig" || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"
+            if [ -f "$GITHUB_WORKSPACE/lingluo_ref/scripts/ksu_post_setup.sh" ]; then
+              bash "$GITHUB_WORKSPACE/lingluo_ref/scripts/ksu_post_setup.sh" KernelSU sukisu || true
+            fi
+            if [ -f "$GITHUB_WORKSPACE/lingluo_ref/scripts/sukisu_uapi_sync/sync.sh" ]; then
+              bash "$GITHUB_WORKSPACE/lingluo_ref/scripts/sukisu_uapi_sync/sync.sh" KernelSU || true
             fi
           fi
-          echo "使用 SukiSU-Nova 分支: $BRANCH"
-          curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" | bash -s -- "$BRANCH"
 
-          if [ -f "$GITHUB_WORKSPACE/lingluo_ref/scripts/ksu_post_setup.sh" ]; then
-            bash "$GITHUB_WORKSPACE/lingluo_ref/scripts/ksu_post_setup.sh" KernelSU sukisu || true
-          fi
-          if [ -f "$GITHUB_WORKSPACE/lingluo_ref/scripts/sukisu_uapi_sync/sync.sh" ]; then
-            bash "$GITHUB_WORKSPACE/lingluo_ref/scripts/sukisu_uapi_sync/sync.sh" KernelSU || true
-          fi
           if [ -f "$GITHUB_WORKSPACE/lingluo_ref/scripts/sukisu_seccomp_filter/apply.sh" ]; then
             bash "$GITHUB_WORKSPACE/lingluo_ref/scripts/sukisu_seccomp_filter/apply.sh" KernelSU || true
           fi
